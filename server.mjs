@@ -2,11 +2,8 @@ import "dotenv/config";
 import express from "express";
 import cors from "cors";
 import helmet from "helmet";
-import cookieParser from "cookie-parser";
 import rateLimit from "express-rate-limit";
 import multer from "multer";
-import bcrypt from "bcryptjs";
-import jwt from "jsonwebtoken";
 import Database from "better-sqlite3";
 import pino from "pino";
 import pinoHttp from "pino-http";
@@ -30,7 +27,6 @@ db.exec(`
 CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   email TEXT UNIQUE NOT NULL,
-  password_hash TEXT NOT NULL,
   name TEXT NOT NULL,
   role TEXT NOT NULL DEFAULT 'user',
   plan TEXT NOT NULL DEFAULT 'free',
@@ -140,15 +136,16 @@ for (const asset of [
 db.prepare("INSERT OR IGNORE INTO platform_settings(key,value) VALUES(?,?)").run("risk_profile", "balanced");
 db.prepare("INSERT OR IGNORE INTO platform_settings(key,value) VALUES(?,?)").run("aggregation_strategy", "confidence_weighted_consensus");
 
-// Seed a local demo account only outside production. The password can be replaced via the normal profile flow.
-if (!isProduction) {
-  const demoHash = bcrypt.hashSync("TradeNovaDemo!2026", 12);
-  db.prepare("INSERT OR IGNORE INTO users(email,password_hash,name,role,plan) VALUES(?,?,?,?,?)").run("alex@tradenova.app", demoHash, "Alex Stone", "admin", "pro");
-  const demoUser = db.prepare("SELECT id FROM users WHERE email = ?").get("alex@tradenova.app");
-  for (const symbol of ["BTC", "ETH", "SOL", "BNB"]) db.prepare("INSERT OR IGNORE INTO watchlists(user_id,symbol) VALUES(?,?)").run(demoUser.id, symbol);
-  for (const holding of [["BTC", 0.84, 52100], ["ETH", 8.2, 2840], ["SOL", 92, 118], ["AAPL", 34, 188]]) db.prepare("INSERT OR IGNORE INTO holdings(user_id,symbol,quantity,average_cost) VALUES(?,?,?,?)").run(demoUser.id, ...holding);
-  db.prepare("INSERT OR IGNORE INTO subscriptions(user_id,plan,status) VALUES(?,?,?)").run(demoUser.id, "pro", "active");
-}
+// The app now uses one persistent workspace and opens directly without user authentication.
+// Keep upgrades compatible with databases created before authentication was removed.
+const legacyPasswordColumn = db.prepare("PRAGMA table_info(users)").all().some(column => column.name === "password_hash");
+if (legacyPasswordColumn) db.prepare("INSERT OR IGNORE INTO users(email,password_hash,name,role,plan) VALUES(?,?,?,?,?)").run("workspace@tradenova.app", "authentication-disabled", "Alex Stone", "admin", "pro");
+else db.prepare("INSERT OR IGNORE INTO users(email,name,role,plan) VALUES(?,?,?,?)").run("workspace@tradenova.app", "Alex Stone", "admin", "pro");
+const workspaceUser = db.prepare("SELECT id FROM users WHERE email = ?").get("workspace@tradenova.app");
+const workspaceUserId = workspaceUser.id;
+for (const symbol of ["BTC", "ETH", "SOL", "BNB"]) db.prepare("INSERT OR IGNORE INTO watchlists(user_id,symbol) VALUES(?,?)").run(workspaceUserId, symbol);
+for (const holding of [["BTC", 0.84, 52100], ["ETH", 8.2, 2840], ["SOL", 92, 118], ["AAPL", 34, 188]]) db.prepare("INSERT OR IGNORE INTO holdings(user_id,symbol,quantity,average_cost) VALUES(?,?,?,?)").run(workspaceUserId, ...holding);
+db.prepare("INSERT OR IGNORE INTO subscriptions(user_id,plan,status) VALUES(?,?,?)").run(workspaceUserId, "pro", "active");
 
 function encryptionKey() {
   const secret = process.env.APP_ENCRYPTION_KEY;
@@ -173,63 +170,13 @@ const app = express();
 app.set("trust proxy", 1);
 app.disable("x-powered-by");
 app.use(helmet({ contentSecurityPolicy: isProduction ? undefined : false, crossOriginResourcePolicy: { policy: "cross-origin" } }));
-app.use(cors({ origin: process.env.APP_ORIGIN ? process.env.APP_ORIGIN.split(",") : isProduction ? false : true, credentials: true }));
+app.use(cors({ origin: process.env.APP_ORIGIN ? process.env.APP_ORIGIN.split(",") : isProduction ? false : true }));
 app.use(express.json({ limit: "1mb" }));
-app.use(cookieParser());
 app.use(pinoHttp({ logger }));
 
 const apiLimiter = rateLimit({ windowMs: 60_000, limit: 180, standardHeaders: "draft-7", legacyHeaders: false });
-const authLimiter = rateLimit({ windowMs: 15 * 60_000, limit: 15, standardHeaders: "draft-7", legacyHeaders: false });
 const aiLimiter = rateLimit({ windowMs: 60_000, limit: 8, standardHeaders: "draft-7", legacyHeaders: false, message: { error: "AI analysis rate limit reached. Please try again shortly." } });
 app.use("/api", apiLimiter);
-
-const JWT_SECRET = process.env.JWT_SECRET || (isProduction ? "" : "local-jwt-secret-change-before-production");
-if (!JWT_SECRET) throw new Error("JWT_SECRET is required in production");
-function signSession(user) { return jwt.sign({ sub: user.id, role: user.role }, JWT_SECRET, { expiresIn: "7d", issuer: "tradenova" }); }
-function setSession(res, token) { res.cookie("tn_session", token, { httpOnly: true, secure: isProduction, sameSite: "lax", maxAge: 7 * 86400000, path: "/" }); }
-function authenticate(req, res, next) {
-  try {
-    const header = req.headers.authorization;
-    const token = req.cookies.tn_session || (header?.startsWith("Bearer ") ? header.slice(7) : null);
-    if (!token) return res.status(401).json({ error: "Authentication required" });
-    req.user = jwt.verify(token, JWT_SECRET, { issuer: "tradenova" });
-    next();
-  } catch { res.status(401).json({ error: "Invalid or expired session" }); }
-}
-function optionalAuth(req, _res, next) {
-  try { const token = req.cookies.tn_session; if (token) req.user = jwt.verify(token, JWT_SECRET, { issuer: "tradenova" }); } catch { /* anonymous demo */ }
-  next();
-}
-function adminOnly(req, res, next) { if (req.user?.role !== "admin") return res.status(403).json({ error: "Admin access required" }); next(); }
-
-const credentialsSchema = z.object({ email: z.string().email().max(254), password: z.string().min(10).max(128), name: z.string().trim().min(2).max(80).optional() });
-app.post("/api/auth/register", authLimiter, async (req, res) => {
-  const parsed = credentialsSchema.safeParse(req.body);
-  if (!parsed.success || !parsed.data.name) return res.status(400).json({ error: "Valid name, email, and a 10+ character password are required" });
-  try {
-    const hash = await bcrypt.hash(parsed.data.password, 12);
-    const result = db.prepare("INSERT INTO users(email,password_hash,name) VALUES(?,?,?)").run(parsed.data.email.toLowerCase(), hash, parsed.data.name);
-    const user = { id: Number(result.lastInsertRowid), name: parsed.data.name, email: parsed.data.email.toLowerCase(), role: "user", plan: "free" };
-    setSession(res, signSession(user)); res.status(201).json({ user });
-  } catch (error) { if (String(error).includes("UNIQUE")) return res.status(409).json({ error: "An account with this email already exists" }); throw error; }
-});
-app.post("/api/auth/login", authLimiter, async (req, res) => {
-  const parsed = credentialsSchema.omit({ name: true }).safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: "Invalid credentials" });
-  const user = db.prepare("SELECT id,email,name,role,plan,password_hash FROM users WHERE email = ?").get(parsed.data.email.toLowerCase());
-  if (!user || !(await bcrypt.compare(parsed.data.password, user.password_hash))) return res.status(401).json({ error: "Invalid credentials" });
-  setSession(res, signSession(user));
-  const { password_hash: _passwordHash, ...safeUser } = user;
-  res.json({ user: safeUser });
-});
-app.post("/api/auth/logout", (_req, res) => { res.clearCookie("tn_session", { path: "/" }); res.status(204).end(); });
-app.get("/api/auth/me", authenticate, (req, res) => { const user = db.prepare("SELECT id,email,name,role,plan,created_at FROM users WHERE id = ?").get(req.user.sub); res.json({ user }); });
-app.patch("/api/profile", authenticate, (req, res) => {
-  const parsed = z.object({ name: z.string().trim().min(2).max(80) }).safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: "Invalid profile" });
-  db.prepare("UPDATE users SET name=? WHERE id=?").run(parsed.data.name, req.user.sub);
-  res.json({ user: db.prepare("SELECT id,email,name,role,plan,created_at FROM users WHERE id=?").get(req.user.sub) });
-});
 
 const marketFallback = [
   { symbol: "BTC", name: "Bitcoin", price: 67428.31, change: 2.41 }, { symbol: "ETH", name: "Ethereum", price: 3542.18, change: 1.86 },
@@ -246,32 +193,32 @@ app.get("/api/market/quotes", async (_req, res) => {
   res.json({ source: "demo", delayed: true, data: marketFallback, warning: "Demo data — configure a market data provider for live quotes." });
 });
 
-app.get("/api/portfolio", authenticate, (req, res) => {
-  const holdings = db.prepare("SELECT h.symbol,a.name,a.instrument_type,h.quantity,h.average_cost,h.updated_at FROM holdings h LEFT JOIN assets a ON a.symbol=h.symbol WHERE h.user_id=? ORDER BY h.updated_at DESC").all(req.user.sub);
+app.get("/api/portfolio", (req, res) => {
+  const holdings = db.prepare("SELECT h.symbol,a.name,a.instrument_type,h.quantity,h.average_cost,h.updated_at FROM holdings h LEFT JOIN assets a ON a.symbol=h.symbol WHERE h.user_id=? ORDER BY h.updated_at DESC").all(workspaceUserId);
   res.json({ holdings });
 });
-app.put("/api/portfolio/:symbol", authenticate, (req, res) => {
+app.put("/api/portfolio/:symbol", (req, res) => {
   const parsed = z.object({ quantity: z.number().min(0), averageCost: z.number().min(0) }).safeParse(req.body);
   const symbol = z.string().regex(/^[A-Z0-9/.:-]{2,20}$/).safeParse(req.params.symbol);
   if (!parsed.success || !symbol.success) return res.status(400).json({ error: "Invalid holding" });
   db.prepare(`INSERT INTO holdings(user_id,symbol,quantity,average_cost,updated_at) VALUES(?,?,?,?,CURRENT_TIMESTAMP)
     ON CONFLICT(user_id,symbol) DO UPDATE SET quantity=excluded.quantity, average_cost=excluded.average_cost, updated_at=CURRENT_TIMESTAMP`)
-    .run(req.user.sub, symbol.data, parsed.data.quantity, parsed.data.averageCost);
+    .run(workspaceUserId, symbol.data, parsed.data.quantity, parsed.data.averageCost);
   res.json({ symbol: symbol.data, ...parsed.data });
 });
-app.get("/api/watchlist", authenticate, (req, res) => res.json({ items: db.prepare("SELECT symbol,created_at FROM watchlists WHERE user_id=? ORDER BY created_at DESC").all(req.user.sub) }));
-app.post("/api/watchlist", authenticate, (req, res) => { const symbol = z.string().regex(/^[A-Z0-9/.:-]{2,20}$/).safeParse(req.body.symbol); if (!symbol.success) return res.status(400).json({ error: "Invalid symbol" }); db.prepare("INSERT OR IGNORE INTO watchlists(user_id,symbol) VALUES(?,?)").run(req.user.sub, symbol.data); res.status(201).json({ symbol: symbol.data }); });
-app.delete("/api/watchlist/:symbol", authenticate, (req, res) => { db.prepare("DELETE FROM watchlists WHERE user_id=? AND symbol=?").run(req.user.sub, req.params.symbol); res.status(204).end(); });
-app.get("/api/transactions", authenticate, (req, res) => res.json({ items: db.prepare("SELECT id,symbol,side,quantity,price,status,created_at FROM transactions WHERE user_id=? ORDER BY created_at DESC LIMIT 100").all(req.user.sub) }));
-app.post("/api/transactions", authenticate, (req, res) => {
+app.get("/api/watchlist", (req, res) => res.json({ items: db.prepare("SELECT symbol,created_at FROM watchlists WHERE user_id=? ORDER BY created_at DESC").all(workspaceUserId) }));
+app.post("/api/watchlist", (req, res) => { const symbol = z.string().regex(/^[A-Z0-9/.:-]{2,20}$/).safeParse(req.body.symbol); if (!symbol.success) return res.status(400).json({ error: "Invalid symbol" }); db.prepare("INSERT OR IGNORE INTO watchlists(user_id,symbol) VALUES(?,?)").run(workspaceUserId, symbol.data); res.status(201).json({ symbol: symbol.data }); });
+app.delete("/api/watchlist/:symbol", (req, res) => { db.prepare("DELETE FROM watchlists WHERE user_id=? AND symbol=?").run(workspaceUserId, req.params.symbol); res.status(204).end(); });
+app.get("/api/transactions", (req, res) => res.json({ items: db.prepare("SELECT id,symbol,side,quantity,price,status,created_at FROM transactions WHERE user_id=? ORDER BY created_at DESC LIMIT 100").all(workspaceUserId) }));
+app.post("/api/transactions", (req, res) => {
   const parsed = z.object({ symbol: z.string().regex(/^[A-Z0-9/.:-]{2,20}$/), side: z.enum(["buy", "sell"]), quantity: z.number().positive(), price: z.number().positive() }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "Invalid order" });
-  const result = db.prepare("INSERT INTO transactions(user_id,symbol,side,quantity,price) VALUES(?,?,?,?,?)").run(req.user.sub, parsed.data.symbol, parsed.data.side, parsed.data.quantity, parsed.data.price);
-  db.prepare("INSERT INTO audit_log(user_id,action,metadata) VALUES(?,?,?)").run(req.user.sub, "transaction.created", JSON.stringify({ id: Number(result.lastInsertRowid), symbol: parsed.data.symbol, side: parsed.data.side }));
+  const result = db.prepare("INSERT INTO transactions(user_id,symbol,side,quantity,price) VALUES(?,?,?,?,?)").run(workspaceUserId, parsed.data.symbol, parsed.data.side, parsed.data.quantity, parsed.data.price);
+  db.prepare("INSERT INTO audit_log(user_id,action,metadata) VALUES(?,?,?)").run(workspaceUserId, "transaction.created", JSON.stringify({ id: Number(result.lastInsertRowid), symbol: parsed.data.symbol, side: parsed.data.side }));
   res.status(201).json({ id: Number(result.lastInsertRowid), status: "completed" });
 });
-app.get("/api/alerts", authenticate, (req, res) => res.json({ items: db.prepare("SELECT id,symbol,condition,threshold,active,created_at FROM alerts WHERE user_id=? ORDER BY created_at DESC").all(req.user.sub) }));
-app.post("/api/alerts", authenticate, (req, res) => { const parsed = z.object({ symbol: z.string().min(2).max(20), condition: z.enum(["above", "below", "change"]), threshold: z.number() }).safeParse(req.body); if (!parsed.success) return res.status(400).json({ error: "Invalid alert" }); const result = db.prepare("INSERT INTO alerts(user_id,symbol,condition,threshold) VALUES(?,?,?,?)").run(req.user.sub, parsed.data.symbol, parsed.data.condition, parsed.data.threshold); res.status(201).json({ id: Number(result.lastInsertRowid) }); });
+app.get("/api/alerts", (req, res) => res.json({ items: db.prepare("SELECT id,symbol,condition,threshold,active,created_at FROM alerts WHERE user_id=? ORDER BY created_at DESC").all(workspaceUserId) }));
+app.post("/api/alerts", (req, res) => { const parsed = z.object({ symbol: z.string().min(2).max(20), condition: z.enum(["above", "below", "change"]), threshold: z.number() }).safeParse(req.body); if (!parsed.success) return res.status(400).json({ error: "Invalid alert" }); const result = db.prepare("INSERT INTO alerts(user_id,symbol,condition,threshold) VALUES(?,?,?,?)").run(workspaceUserId, parsed.data.symbol, parsed.data.condition, parsed.data.threshold); res.status(201).json({ id: Number(result.lastInsertRowid) }); });
 
 function providerRecord(provider) { return db.prepare("SELECT provider,model,encrypted_key,priority,enabled FROM ai_providers WHERE provider=? AND enabled=1").get(provider); }
 function providerConfig(provider) {
@@ -326,7 +273,7 @@ function aggregate(results, timeframe) {
 }
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024, files: 1 }, fileFilter: (_req, file, cb) => cb(null, ["image/png", "image/jpeg", "image/webp"].includes(file.mimetype)) });
-app.post("/api/ai/analyze", aiLimiter, optionalAuth, upload.single("chart"), async (req, res) => {
+app.post("/api/ai/analyze", aiLimiter, upload.single("chart"), async (req, res) => {
   const parsed = z.object({ asset: z.string().min(2).max(40), timeframe: z.string().min(2).max(40), question: z.string().max(500).default(""), providers: z.string().max(100).default("openai") }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "Invalid analysis request" });
   const requested = parsed.data.providers.toLowerCase();
@@ -340,33 +287,34 @@ app.post("/api/ai/analyze", aiLimiter, optionalAuth, upload.single("chart"), asy
   const failures = settled.flatMap((item, index) => item.status === "rejected" ? [{ provider: configs[index]?.provider || "unknown", error: item.reason?.message || "Provider failed" }] : []);
   if (!successful.length) { logger.warn({ failures }, "All AI providers failed"); return res.status(502).json({ error: "Configured AI providers could not complete this analysis", failures }); }
   const analysis = aggregate(successful, parsed.data.timeframe);
-  if (req.user?.sub) db.prepare("INSERT INTO audit_log(user_id,action,metadata) VALUES(?,?,?)").run(req.user.sub, "ai.analysis", JSON.stringify({ asset: parsed.data.asset, providers: successful.map(x => x.provider), signal: analysis.signal }));
+  db.prepare("INSERT INTO audit_log(user_id,action,metadata) VALUES(?,?,?)").run(workspaceUserId, "ai.analysis", JSON.stringify({ asset: parsed.data.asset, providers: successful.map(x => x.provider), signal: analysis.signal }));
   res.json({ analysis, models: successful.map(x => ({ provider: x.provider, signal: x.analysis.signal, confidence: x.analysis.confidence })), failures, disclaimer: "AI-generated analysis is probabilistic, can be incorrect, and is not financial advice. Market conditions can change rapidly." });
 });
 
 const providerSchema = z.object({ provider: z.enum(["openai", "gemini", "anthropic"]), model: z.string().min(2).max(100), apiKey: z.string().min(12).max(500), priority: z.number().int().min(1).max(100).default(50), enabled: z.boolean().default(true) });
-app.get("/api/admin/providers", authenticate, adminOnly, (_req, res) => { const rows = db.prepare("SELECT provider,model,priority,enabled,updated_at FROM ai_providers ORDER BY priority DESC").all(); res.json({ providers: rows.map(row => ({ ...row, configured: true })) }); });
-app.put("/api/admin/providers/:provider", authenticate, adminOnly, (req, res) => {
+app.get("/api/admin/providers", (_req, res) => { const rows = db.prepare("SELECT provider,model,priority,enabled,updated_at FROM ai_providers ORDER BY priority DESC").all(); res.json({ providers: rows.map(row => ({ ...row, configured: true })) }); });
+app.put("/api/admin/providers/:provider", (req, res) => {
   const parsed = providerSchema.safeParse({ ...req.body, provider: req.params.provider });
   if (!parsed.success) return res.status(400).json({ error: "Invalid provider configuration" });
   db.prepare(`INSERT INTO ai_providers(provider,model,encrypted_key,priority,enabled,updated_at) VALUES(?,?,?,?,?,CURRENT_TIMESTAMP)
     ON CONFLICT(provider) DO UPDATE SET model=excluded.model, encrypted_key=excluded.encrypted_key, priority=excluded.priority, enabled=excluded.enabled, updated_at=CURRENT_TIMESTAMP`)
     .run(parsed.data.provider, parsed.data.model, encrypt(parsed.data.apiKey), parsed.data.priority, parsed.data.enabled ? 1 : 0);
-  db.prepare("INSERT INTO audit_log(user_id,action,metadata) VALUES(?,?,?)").run(req.user.sub, "ai_provider.updated", JSON.stringify({ provider: parsed.data.provider, model: parsed.data.model }));
+  db.prepare("INSERT INTO audit_log(user_id,action,metadata) VALUES(?,?,?)").run(workspaceUserId, "ai_provider.updated", JSON.stringify({ provider: parsed.data.provider, model: parsed.data.model }));
   res.json({ provider: parsed.data.provider, configured: true });
 });
-app.delete("/api/admin/providers/:provider", authenticate, adminOnly, (req, res) => { db.prepare("DELETE FROM ai_providers WHERE provider=?").run(req.params.provider); res.status(204).end(); });
-app.get("/api/admin/analytics", authenticate, adminOnly, (_req, res) => { const users = db.prepare("SELECT COUNT(*) AS count FROM users").get().count; const analyses = db.prepare("SELECT COUNT(*) AS count FROM audit_log WHERE action='ai.analysis'").get().count; const orders = db.prepare("SELECT COUNT(*) AS count FROM transactions").get().count; res.json({ users, analyses, orders, providers: db.prepare("SELECT COUNT(*) AS count FROM ai_providers WHERE enabled=1").get().count }); });
-app.get("/api/admin/users", authenticate, adminOnly, (_req, res) => res.json({ users: db.prepare("SELECT id,email,name,role,plan,created_at FROM users ORDER BY created_at DESC LIMIT 250").all() }));
-app.patch("/api/admin/users/:id", authenticate, adminOnly, (req, res) => { const parsed = z.object({ role: z.enum(["user", "admin"]).optional(), plan: z.enum(["free", "pro", "enterprise"]).optional() }).refine(v => v.role || v.plan).safeParse(req.body); if (!parsed.success) return res.status(400).json({ error: "Invalid user update" }); if (parsed.data.role) db.prepare("UPDATE users SET role=? WHERE id=?").run(parsed.data.role, req.params.id); if (parsed.data.plan) db.prepare("UPDATE users SET plan=? WHERE id=?").run(parsed.data.plan, req.params.id); res.json({ user: db.prepare("SELECT id,email,name,role,plan,created_at FROM users WHERE id=?").get(req.params.id) }); });
-app.get("/api/admin/assets", authenticate, adminOnly, (_req, res) => res.json({ assets: db.prepare("SELECT symbol,name,instrument_type,quote_currency,enabled,config,updated_at FROM assets ORDER BY symbol").all() }));
-app.put("/api/admin/assets/:symbol", authenticate, adminOnly, (req, res) => { const parsed = z.object({ name: z.string().min(1).max(100), instrumentType: z.enum(["crypto", "digital_asset", "stock", "forex", "commodity", "other"]), quoteCurrency: z.string().min(2).max(10).default("USD"), enabled: z.boolean().default(true), config: z.record(z.string(), z.unknown()).optional() }).safeParse(req.body); const symbol = z.string().regex(/^[A-Z0-9/.:-]{2,20}$/).safeParse(req.params.symbol); if (!parsed.success || !symbol.success) return res.status(400).json({ error: "Invalid asset" }); db.prepare(`INSERT INTO assets(symbol,name,instrument_type,quote_currency,enabled,config,updated_at) VALUES(?,?,?,?,?,?,CURRENT_TIMESTAMP) ON CONFLICT(symbol) DO UPDATE SET name=excluded.name,instrument_type=excluded.instrument_type,quote_currency=excluded.quote_currency,enabled=excluded.enabled,config=excluded.config,updated_at=CURRENT_TIMESTAMP`).run(symbol.data, parsed.data.name, parsed.data.instrumentType, parsed.data.quoteCurrency, parsed.data.enabled ? 1 : 0, JSON.stringify(parsed.data.config || {})); res.json({ symbol: symbol.data }); });
-app.get("/api/admin/market-providers", authenticate, adminOnly, (_req, res) => res.json({ providers: db.prepare("SELECT name,base_url,enabled,updated_at,CASE WHEN encrypted_key IS NOT NULL THEN 1 ELSE 0 END AS configured FROM market_providers").all() }));
-app.put("/api/admin/market-providers/:name", authenticate, adminOnly, (req, res) => { const parsed = z.object({ baseUrl: z.string().url(), apiKey: z.string().min(8).max(500).optional(), enabled: z.boolean().default(true) }).safeParse(req.body); if (!parsed.success) return res.status(400).json({ error: "Invalid market provider" }); const current = db.prepare("SELECT encrypted_key FROM market_providers WHERE name=?").get(req.params.name); const encryptedKey = parsed.data.apiKey ? encrypt(parsed.data.apiKey) : current?.encrypted_key || null; db.prepare(`INSERT INTO market_providers(name,base_url,encrypted_key,enabled,updated_at) VALUES(?,?,?,?,CURRENT_TIMESTAMP) ON CONFLICT(name) DO UPDATE SET base_url=excluded.base_url,encrypted_key=excluded.encrypted_key,enabled=excluded.enabled,updated_at=CURRENT_TIMESTAMP`).run(req.params.name, parsed.data.baseUrl, encryptedKey, parsed.data.enabled ? 1 : 0); res.json({ name: req.params.name, configured: Boolean(encryptedKey) }); });
-app.get("/api/admin/settings", authenticate, adminOnly, (_req, res) => res.json({ settings: db.prepare("SELECT key,value,updated_at FROM platform_settings ORDER BY key").all() }));
-app.put("/api/admin/settings/:key", authenticate, adminOnly, (req, res) => { const value = z.union([z.string(), z.number(), z.boolean(), z.record(z.string(), z.unknown())]).safeParse(req.body.value); if (!value.success || req.params.key.length > 80) return res.status(400).json({ error: "Invalid setting" }); db.prepare(`INSERT INTO platform_settings(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=CURRENT_TIMESTAMP`).run(req.params.key, typeof value.data === "string" ? value.data : JSON.stringify(value.data)); res.json({ key: req.params.key, value: value.data }); });
-app.get("/api/admin/prompts", authenticate, adminOnly, (_req, res) => res.json({ prompts: db.prepare("SELECT id,name,prompt,active,updated_at FROM ai_prompts ORDER BY updated_at DESC").all() }));
-app.get("/api/health",  (_req, res) => res.json({ status: "ok", version: "1.0.0", timestamp: new Date().toISOString() }));
+app.delete("/api/admin/providers/:provider", (req, res) => { db.prepare("DELETE FROM ai_providers WHERE provider=?").run(req.params.provider); res.status(204).end(); });
+app.get("/api/admin/analytics", (_req, res) => { const users = db.prepare("SELECT COUNT(*) AS count FROM users").get().count; const analyses = db.prepare("SELECT COUNT(*) AS count FROM audit_log WHERE action='ai.analysis'").get().count; const orders = db.prepare("SELECT COUNT(*) AS count FROM transactions").get().count; res.json({ users, analyses, orders, providers: db.prepare("SELECT COUNT(*) AS count FROM ai_providers WHERE enabled=1").get().count }); });
+app.get("/api/admin/users", (_req, res) => res.json({ users: db.prepare("SELECT id,email,name,role,plan,created_at FROM users ORDER BY created_at DESC LIMIT 250").all() }));
+app.patch("/api/admin/users/:id", (req, res) => { const parsed = z.object({ role: z.enum(["user", "admin"]).optional(), plan: z.enum(["free", "pro", "enterprise"]).optional() }).refine(v => v.role || v.plan).safeParse(req.body); if (!parsed.success) return res.status(400).json({ error: "Invalid user update" }); if (parsed.data.role) db.prepare("UPDATE users SET role=? WHERE id=?").run(parsed.data.role, req.params.id); if (parsed.data.plan) db.prepare("UPDATE users SET plan=? WHERE id=?").run(parsed.data.plan, req.params.id); res.json({ user: db.prepare("SELECT id,email,name,role,plan,created_at FROM users WHERE id=?").get(req.params.id) }); });
+app.get("/api/admin/assets", (_req, res) => res.json({ assets: db.prepare("SELECT symbol,name,instrument_type,quote_currency,enabled,config,updated_at FROM assets ORDER BY symbol").all() }));
+app.put("/api/admin/assets/:symbol", (req, res) => { const parsed = z.object({ name: z.string().min(1).max(100), instrumentType: z.enum(["crypto", "digital_asset", "stock", "forex", "commodity", "other"]), quoteCurrency: z.string().min(2).max(10).default("USD"), enabled: z.boolean().default(true), config: z.record(z.string(), z.unknown()).optional() }).safeParse(req.body); const symbol = z.string().regex(/^[A-Z0-9/.:-]{2,20}$/).safeParse(req.params.symbol); if (!parsed.success || !symbol.success) return res.status(400).json({ error: "Invalid asset" }); db.prepare(`INSERT INTO assets(symbol,name,instrument_type,quote_currency,enabled,config,updated_at) VALUES(?,?,?,?,?,?,CURRENT_TIMESTAMP) ON CONFLICT(symbol) DO UPDATE SET name=excluded.name,instrument_type=excluded.instrument_type,quote_currency=excluded.quote_currency,enabled=excluded.enabled,config=excluded.config,updated_at=CURRENT_TIMESTAMP`).run(symbol.data, parsed.data.name, parsed.data.instrumentType, parsed.data.quoteCurrency, parsed.data.enabled ? 1 : 0, JSON.stringify(parsed.data.config || {})); res.json({ symbol: symbol.data }); });
+app.get("/api/admin/market-providers", (_req, res) => res.json({ providers: db.prepare("SELECT name,base_url,enabled,updated_at,CASE WHEN encrypted_key IS NOT NULL THEN 1 ELSE 0 END AS configured FROM market_providers").all() }));
+app.put("/api/admin/market-providers/:name", (req, res) => { const parsed = z.object({ baseUrl: z.string().url(), apiKey: z.string().min(8).max(500).optional(), enabled: z.boolean().default(true) }).safeParse(req.body); if (!parsed.success) return res.status(400).json({ error: "Invalid market provider" }); const current = db.prepare("SELECT encrypted_key FROM market_providers WHERE name=?").get(req.params.name); const encryptedKey = parsed.data.apiKey ? encrypt(parsed.data.apiKey) : current?.encrypted_key || null; db.prepare(`INSERT INTO market_providers(name,base_url,encrypted_key,enabled,updated_at) VALUES(?,?,?,?,CURRENT_TIMESTAMP) ON CONFLICT(name) DO UPDATE SET base_url=excluded.base_url,encrypted_key=excluded.encrypted_key,enabled=excluded.enabled,updated_at=CURRENT_TIMESTAMP`).run(req.params.name, parsed.data.baseUrl, encryptedKey, parsed.data.enabled ? 1 : 0); res.json({ name: req.params.name, configured: Boolean(encryptedKey) }); });
+app.get("/api/admin/settings", (_req, res) => res.json({ settings: db.prepare("SELECT key,value,updated_at FROM platform_settings ORDER BY key").all() }));
+app.put("/api/admin/settings/:key", (req, res) => { const value = z.union([z.string(), z.number(), z.boolean(), z.record(z.string(), z.unknown())]).safeParse(req.body.value); if (!value.success || req.params.key.length > 80) return res.status(400).json({ error: "Invalid setting" }); db.prepare(`INSERT INTO platform_settings(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=CURRENT_TIMESTAMP`).run(req.params.key, typeof value.data === "string" ? value.data : JSON.stringify(value.data)); res.json({ key: req.params.key, value: value.data }); });
+app.get("/api/admin/prompts", (_req, res) => res.json({ prompts: db.prepare("SELECT id,name,prompt,active,updated_at FROM ai_prompts ORDER BY updated_at DESC").all() }));
+app.get("/api/health", (_req, res) => res.json({ status: "ok", version: "1.1.0", mode: "single-workspace", timestamp: new Date().toISOString() }));
+app.all("/api/{*splat}", (_req, res) => res.status(404).json({ error: "API route not found" }));
 
 if (isProduction && existsSync(path.join(__dirname, "dist", "index.html"))) {
   app.use(express.static(path.join(__dirname, "dist"), { maxAge: "1h" }));
